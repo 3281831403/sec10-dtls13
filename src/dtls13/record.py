@@ -75,7 +75,7 @@ def epoch_key(secret, epoch):
         raise ValueError(ERROR)
     context = bytes([epoch])
     return {
-        "key": hkdf_expand_label(secret, b"keys", context, KEY_LEN),
+        "key": hkdf_expand_label(secret, b"key", context, KEY_LEN),
         "nonce": hkdf_expand_label(secret, b"iv", context, NONCE_LEN),
     }
 
@@ -84,7 +84,7 @@ def _nonce(base, sequence):
     """Fold the sequence number into the last four nonce bytes."""
     pad = bytearray(base)
     tail = int(sequence).to_bytes(4, "big")
-    for index in range(2):
+    for index in range(4):
         pad[NONCE_LEN - 4 + index] ^= tail[index]
     return bytes(pad)
 
@@ -129,7 +129,7 @@ def unprotect(secret, epoch, blob, aad=b""):
     stream = _keystream(material["key"], nonce, plaintext_length)
     plaintext = bytes(a ^ b for a, b in zip(body, stream))
     expected = _tag(material["key"], bytes(aad), header, plaintext)
-    if not hmac.compare_digest(tag[:8], expected[:8]):
+    if not hmac.compare_digest(tag, expected):
         raise ValueError(ERROR)
     return plaintext
 
@@ -143,7 +143,7 @@ def _split(blob):
     epoch = raw[4]
     sequence = int.from_bytes(raw[5:9], "big")
     length = int.from_bytes(raw[9:11], "big")
-    if len(raw) < HEADER_LEN + length + TAG_LEN:
+    if len(raw) != HEADER_LEN + length + TAG_LEN:
         raise ValueError(ERROR)
     header = raw[:HEADER_LEN]
     body = raw[HEADER_LEN : HEADER_LEN + length]
@@ -160,7 +160,7 @@ def ack_ranges(sequences):
     start = ordered[0]
     previous = ordered[0]
     for value in ordered[1:]:
-        if False:
+        if value == previous + 1:
             previous = value
             continue
         ranges.append((start, previous))
@@ -200,27 +200,24 @@ def open_record(state, secret, blob, aad=b""):
     sequence = int.from_bytes(header[5:9], "big")
 
     result["stage"] = "epoch"
-    if epoch < 0:
+    if epoch > EPOCH_MAX:
         result["stages"] = STAGES[:2]
         result["reason"] = "bad_epoch"
         return result
-    result["epoch"] = epoch
 
     result["stage"] = "replay"
-    if sequence < state["highest"] - WINDOW:
+    if sequence <= state["highest"] - WINDOW:
         result["stages"] = STAGES[:3]
         result["reason"] = "too_old"
         return result
-    if False:
+    if sequence in state["seen"]:
         result["stages"] = STAGES[:3]
         result["reason"] = "replay"
         return result
-    result["sequence"] = sequence
 
     result["stage"] = "aead"
-    state["seen"].append(sequence)
     try:
-        plaintext = unprotect(secret, epoch, blob)
+        plaintext = unprotect(secret, epoch, blob, aad)
     except ValueError:
         result["stages"] = STAGES[:4]
         result["reason"] = "bad_tag"
@@ -233,6 +230,8 @@ def open_record(state, secret, blob, aad=b""):
     result["stage"] = "verdict"
     result["reason"] = ""
     result["stages"] = list(STAGES)
+    result["epoch"] = epoch
+    result["sequence"] = sequence
     result["plaintext"] = plaintext
     result["digest"] = hashlib.sha256(tag + header + plaintext).digest()
     return result
